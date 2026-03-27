@@ -1,0 +1,308 @@
+name: Backend CI/CD - Scan, Deploy & Rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      action_type:
+        description: "Select the action to perform"
+        required: true
+        type: choice
+        options:
+          - scan
+          - deploy
+          - rollback
+        default: deploy
+
+jobs:
+
+# -------------------------------------------------------
+# Detect Environment
+# -------------------------------------------------------
+  setup-vars:
+    runs-on: ubuntu-latest
+    outputs:
+      deploy_env: ${{ steps.setvars.outputs.deploy_env }}
+      folder_name: ${{ steps.setvars.outputs.folder_name }}
+
+    steps:
+      - name: Detect Environment
+        id: setvars
+        run: |
+          BRANCH="${GITHUB_REF_NAME:-release/pre-release}"
+          echo "Current branch: $BRANCH"
+          echo "folder_name=ozonemdm-api" >> $GITHUB_OUTPUT
+
+          echo "folder_name=ozonemdm-api" >> $GITHUB_OUTPUT
+
+          if [[ "$BRANCH" == "main" ]]; then
+            echo "deploy_env=production" >> $GITHUB_OUTPUT
+            echo "🌍 Environment: PRODUCTION"
+          elif [[ "$BRANCH" == "release/pre-release" || "$BRANCH" == "pre-release" ]]; then
+            echo "deploy_env=development" >> $GITHUB_OUTPUT
+            echo "🌍 Environment: DEVELOPMENT"
+          else
+            echo "❌ Unsupported branch"
+            exit 1
+          fi
+
+
+# -------------------------------------------------------
+# Validate Input
+# -------------------------------------------------------
+  validate-inputs:
+    needs: setup-vars
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Validate Action
+        run: |
+          ACTION="${{ github.event.inputs.action_type }}"
+
+          if [[ "$ACTION" != "scan" && "$ACTION" != "deploy" && "$ACTION" != "rollback" ]]; then
+            echo "❌ Invalid action_type"
+            exit 1
+          fi
+
+          echo "✅ Action valid"
+
+
+# -------------------------------------------------------
+# Validate Folder
+# -------------------------------------------------------
+  validate-folder:
+    needs: [setup-vars, validate-inputs]
+    if: ${{ github.event.inputs.action_type == 'deploy' }}
+    runs-on: ubuntu-latest
+
+    steps:
+
+      - name: Select Server
+        id: server
+        run: |
+          if [[ "${{ needs.setup-vars.outputs.deploy_env }}" == "development" ]]; then
+            echo "host=13.127.63.13" >> $GITHUB_OUTPUT
+            echo "user=ubuntu" >> $GITHUB_OUTPUT
+            echo "port=22" >> $GITHUB_OUTPUT
+            echo "key=DEV" >> $GITHUB_OUTPUT
+          else
+            echo "host=13.204.167.142" >> $GITHUB_OUTPUT
+            echo "user=ec2-user" >> $GITHUB_OUTPUT
+            echo "port=5511" >> $GITHUB_OUTPUT
+            echo "key=PROD" >> $GITHUB_OUTPUT
+          fi
+
+      - name: ✅ Validate ozonemdm-api Folder Exists
+        uses: appleboy/ssh-action@v1.0.0
+        with:
+          host: ${{ steps.server.outputs.host }}
+          username: ${{ steps.server.outputs.user }}
+          port: ${{ steps.server.outputs.port }}
+          key: ${{ steps.server.outputs.key == 'DEV' && secrets.SSH_DEV_KEY || secrets.SSH_PROD_KEY }}
+          script: |
+            if [ ! -d "/var/www/html/ozonemdm-api" ]; then
+              echo "❌ Backend folder '/var/www/html/ozonemdm-api' does not exist."
+              exit 1
+            fi
+            echo "✅ Folder exists"
+
+
+# -------------------------------------------------------
+# Deploy Backend
+# -------------------------------------------------------
+  deploy-backend:
+    needs: [setup-vars, validate-folder]
+    if: ${{ github.event.inputs.action_type == 'deploy' }}
+    runs-on: ubuntu-latest
+
+    steps:
+
+      - uses: actions/checkout@v4
+
+      - name: Select Server
+        id: server
+        run: |
+          if [[ "${{ needs.setup-vars.outputs.deploy_env }}" == "development" ]]; then
+            echo "host=13.127.63.13" >> $GITHUB_OUTPUT
+            echo "user=ubuntu" >> $GITHUB_OUTPUT
+            echo "port=22" >> $GITHUB_OUTPUT
+            echo "key=DEV" >> $GITHUB_OUTPUT
+          else
+            echo "host=13.204.167.142" >> $GITHUB_OUTPUT
+            echo "user=ec2-user" >> $GITHUB_OUTPUT
+            echo "port=5511" >> $GITHUB_OUTPUT
+            echo "key=PROD" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Install Dependencies
+        run: npm install
+
+      - name: Build NestJS
+        run: node --max-old-space-size=4096 ./node_modules/.bin/nest build
+
+      - name: Package Build
+        run: zip -r build.zip dist package.json
+
+      - name: Upload Build
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ steps.server.outputs.host }}
+          username: ${{ steps.server.outputs.user }}
+          port: ${{ steps.server.outputs.port }}
+          key: ${{ steps.server.outputs.key == 'DEV' && secrets.SSH_DEV_KEY || secrets.SSH_PROD_KEY }}
+          source: build.zip
+          target: /opt/backend
+
+      - name: Deploy Backend
+        uses: appleboy/ssh-action@v1.0.0
+        with:
+          host: ${{ steps.server.outputs.host }}
+          username: ${{ steps.server.outputs.user }}
+          port: ${{ steps.server.outputs.port }}
+          key: ${{ steps.server.outputs.key == 'DEV' && secrets.SSH_DEV_KEY || secrets.SSH_PROD_KEY }}
+          script: |
+            BACKUP_DIR="/opt/backend/ozonemdm-api_dist/dist"
+            echo "📁 Creating backup..."
+            rm -rf "$BACKUP_DIR"
+            mkdir -p "$BACKUP_DIR"
+
+            if [ -d "/var/www/html/ozonemdm-api/dist" ]; then
+              cp -r /var/www/html/ozonemdm-api/dist/* "$BACKUP_DIR"
+              cp -r /var/www/html/ozonemdm-api/package.json "/opt/backend/ozonemdm-api_dist"
+            fi
+
+            TARGET="/var/www/html/ozonemdm-api"
+            BACKUP="/opt/backend/ozonemdm-api_backup"
+
+            mkdir -p "$TARGET"
+            mkdir -p "$BACKUP"
+
+            echo "📦 Creating Backup"
+            rm -rf "$BACKUP"/*
+            cp -r "$TARGET"/dist "$BACKUP"/ || true
+            cp "$TARGET"/package.json "$BACKUP"/ || true
+
+            echo "📦 Deploying Build"
+            cd /opt/backend
+            rm -rf dist/*
+            unzip -o build.zip
+            cp -r dist/* /var/www/html/ozonemdm-api/dist/
+            cp /opt/backend/package.json /var/www/html/ozonemdm-api/
+            cd /var/www/html/ozonemdm-api
+            npm install --legacy-peer-deps
+
+            echo "🔄 Restarting PM2"
+            sudo pm2 restart ozonemdm
+
+            echo "✅ Backend deployed"
+
+
+# -------------------------------------------------------
+# Rollback Backend
+# -------------------------------------------------------
+  rollback-backend:
+    needs: setup-vars
+    if: ${{ github.event.inputs.action_type == 'rollback' }}
+    runs-on: ubuntu-latest
+
+    steps:
+
+      - name: Select Server
+        id: server
+        run: |
+          if [[ "${{ needs.setup-vars.outputs.deploy_env }}" == "development" ]]; then
+            echo "host=13.127.63.13" >> $GITHUB_OUTPUT
+            echo "user=ubuntu" >> $GITHUB_OUTPUT
+            echo "port=22" >> $GITHUB_OUTPUT
+            echo "key=DEV" >> $GITHUB_OUTPUT
+          else
+            echo "host=13.204.167.142" >> $GITHUB_OUTPUT
+            echo "user=ec2-user" >> $GITHUB_OUTPUT
+            echo "port=5511" >> $GITHUB_OUTPUT
+            echo "key=PROD" >> $GITHUB_OUTPUT
+          fi
+
+      - name: ♻️ Rollback ozonemdm-api
+        uses: appleboy/ssh-action@v1.0.0
+        with:
+          host: ${{ steps.server.outputs.host }}
+          username: ${{ steps.server.outputs.user }}
+          port: ${{ steps.server.outputs.port }}
+          key: ${{ steps.server.outputs.key == 'DEV' && secrets.SSH_DEV_KEY || secrets.SSH_PROD_KEY }}
+          script: |
+            BACKUP_DIR="/opt/backend/ozonemdm-api_dist"
+            if [ -d "$BACKUP_DIR" ]; then
+              echo "♻️ Restoring from backup..."
+              rm -rf /var/www/html/ozonemdm-api/dist/*
+              cp -r "$BACKUP_DIR"/dist/* /var/www/html/ozonemdm-api/dist/
+              cp "$BACKUP_DIR"/package.json /var/www/html/ozonemdm-api/
+              cd /var/www/html/ozonemdm-api
+              npm install
+              sudo su - -c "pm2 restart ozonemdm"
+              echo "✅ Rollback complete."
+            else
+              echo "❌ No backup found at $BACKUP_DIR"
+              exit 1
+            fi
+
+            echo "♻ Restoring Backup"
+
+            rm -rf "$TARGET"/dist
+            mkdir -p "$TARGET"/dist
+
+            cp -r "$BACKUP"/dist/* "$TARGET"/dist/
+            cp "$BACKUP"/package.json "$TARGET"/
+
+            cd "$TARGET"
+            npm install
+
+            sudo pm2 restart ozonemdm
+
+            echo "✅ Rollback complete"
+
+
+# -------------------------------------------------------
+# Security Scan
+# -------------------------------------------------------
+  scan-backend:
+    needs: setup-vars
+    if: ${{ github.event.inputs.action_type == 'scan' }}
+    runs-on: ubuntu-latest
+
+    steps:
+
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Dependencies
+        run: npm install
+
+      - name: Sonar Scan
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: |
+          curl -sSLo sonar-scanner.zip https://binaries.sonarsource.com/Distribution/sonar-scanner-cli/sonar-scanner-cli-5.0.1.3006-linux.zip
+          unzip sonar-scanner.zip
+          export PATH="$PWD/sonar-scanner-5.0.1.3006-linux/bin:$PATH"
+
+          sonar-scanner \
+            -Dsonar.projectKey=CRM-Tailwind \
+            -Dsonar.sources=src \
+            -Dsonar.host.url=http://13.203.181.169:9000 \
+            -Dsonar.login=$SONAR_TOKEN
+
+      - name: Bearer Scan
+        run: |
+          curl -sSLo bearer.tar.gz https://github.com/Bearer/bearer/releases/download/v1.49.0/bearer_1.49.0_linux_amd64.tar.gz
+          tar -xzf bearer.tar.gz
+          chmod +x bearer
+          ./bearer scan . --format sarif --output bearer-report.sarif || true
+
+      - name: Upload Report
+        uses: actions/upload-artifact@v4
+        with:
+          name: bearer-report
+          path: bearer-report.sarif
